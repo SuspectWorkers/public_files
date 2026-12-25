@@ -12,4 +12,4 @@ sudo bash -c "$(curl -fsSL https://raw.githubusercontent.com/SuspectWorkers/publ
 
 sudo bash -c "$(curl -fsSL https://raw.githubusercontent.com/SuspectWorkers/public_files/refs/heads/main/check-emmc.sh)"
 
-sudo bash -c "$(curl -fsSL https://raw.githubusercontent.com/SuspectWorkers/public_files/refs/heads/main/optimize-emmc.sh)"
+sudo USE_ZSWAP=true ZSWAP_COMPRESSOR=zstd ZSWAP_MAX_POOL_PERCENT=20 bash -c "$(curl -fsSL https://raw.githubusercontent.com/SuspectWorkers/public_files/refs/heads/main/optimize-emmc.sh)"

@@ -61,6 +61,11 @@ if ! command -v podman-compose >/dev/null 2>&1; then
     fi
 fi
 
+# Разрешаем непривилегированный бинд портов от 80 (нужно для rootless reverse-proxy / web)
+echo "==> Configuring unprivileged port start (80)"
+echo "net.ipv4.ip_unprivileged_port_start=80" | tee /etc/sysctl.d/99-podman-ports.conf >/dev/null
+sysctl --system >/dev/null
+
 # Проверка subuid/subgid для rootless Podman
 if ! grep -q "^${TARGET_USER}:" /etc/subuid 2>/dev/null; then
     usermod --add-subuids 100000-165535 --add-subgids 100000-165535 "$TARGET_USER"

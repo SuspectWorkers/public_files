@@ -1,23 +1,6 @@
 #!/usr/bin/env bash
 # ---------------------------------------------------------------------------
-# Автообновление системы (ядро + Docker) и Hawser для Debian/Ubuntu.
-#
-#  - ставит и настраивает unattended-upgrades под текущую ОС (Debian / Ubuntu
-#    и производные); ядро и docker-ce обновляются через apt;
-#  - включает Docker live-restore (контейнеры переживают обновление docker);
-#  - создаёт /usr/local/sbin/hawser-update.sh + systemd service + timer;
-#  - автоперезагрузка после обновления ядра (по умолчанию в 04:00).
-#
-# Запуск:
-#   bash -c "$(curl -L https://raw.githubusercontent.com/SuspectWorkers/public_files/refs/heads/main/autoupdate.sh)"
-#
-# Переменные окружения (необязательно):
-#   AUTO_REBOOT=true|false     перезагрузка при необходимости (по умолчанию true)
-#   REBOOT_TIME=04:00          время перезагрузки
-#   PRUNE_DOCKER=true|false    перед перезагрузкой выполнять docker system prune -af
-#                              (по умолчанию true; тома НЕ удаляются)
-#   HAWSER_UPDATE_TIME=03:30   время запуска обновления Hawser
-#   HAWSER_UPDATE_DELAY=30m    случайная задержка таймера Hawser
+# Автообновление системы (ядро + Docker / Podman) и Hawser для Debian/Ubuntu.
 # ---------------------------------------------------------------------------
 set -euo pipefail
 
@@ -33,6 +16,34 @@ if [[ $EUID -ne 0 ]]; then
   echo "Запустите от root (sudo bash $0)" >&2
   exit 1
 fi
+
+detect_podman_user() {
+  if [[ -n "${PODMAN_USER:-}" ]]; then
+    echo "$PODMAN_USER"
+    return
+  fi
+  if [[ -n "${SUDO_USER:-}" && "${SUDO_USER}" != "root" ]]; then
+    echo "$SUDO_USER"
+    return
+  fi
+  awk -F: '$3 >= 1000 && $1 != "nobody" { print $1; exit }' /etc/passwd || true
+}
+
+run_as_user_systemd() {
+  local user="$1"
+  shift
+  local uid runtime_dir bus_addr
+  uid=$(id -u "$user")
+  runtime_dir="/run/user/${uid}"
+  bus_addr="unix:path=${runtime_dir}/bus"
+
+  if [[ -S "${runtime_dir}/bus" ]]; then
+    su - "$user" -c "XDG_RUNTIME_DIR='${runtime_dir}' DBUS_SESSION_BUS_ADDRESS='${bus_addr}' $*"
+  else
+    echo "    WARN: user systemd bus для ${user} не найден" >&2
+    return 1
+  fi
+}
 
 # --- определение ОС ---------------------------------------------------------
 . /etc/os-release
@@ -66,11 +77,18 @@ else
     "origin=Debian,codename=${distro_codename}-updates";'
 fi
 
-# Docker-репозиторий добавляем, только если он подключён
 if grep -rqs "download.docker.com" /etc/apt/sources.list /etc/apt/sources.list.d/ 2>/dev/null; then
   ORIGINS="${ORIGINS}
     \"origin=Docker,label=Docker CE\";"
   echo "    Docker-репозиторий найден: docker-ce будет обновляться автоматически"
+fi
+
+# Если подключён внешний репозиторий Podman (например, OBS/Kubic) — разрешаем его в unattended-upgrades
+if grep -rqsE "download\.opensuse\.org|kubic|containers" /etc/apt/sources.list /etc/apt/sources.list.d/ 2>/dev/null; then
+  ORIGINS="${ORIGINS}
+    \"origin=devel:kubic:libcontainers:unstable\";
+    \"origin=Podman\";"
+  echo "    Репозиторий Podman найден: добавлен в Origins-Pattern"
 fi
 
 echo "==> Запись /etc/apt/apt.conf.d/52autoupdate-custom"
@@ -80,8 +98,6 @@ Unattended-Upgrade::Origins-Pattern {
 ${ORIGINS}
 };
 
-// Перезагрузкой управляет autoupdate-reboot.timer (чтобы перед ней
-// можно было выполнить docker system prune), поэтому здесь она выключена
 Unattended-Upgrade::Automatic-Reboot "false";
 
 Unattended-Upgrade::Remove-Unused-Kernel-Packages "true";
@@ -98,8 +114,12 @@ EOF
 systemctl enable --now unattended-upgrades >/dev/null 2>&1 || true
 systemctl enable --now apt-daily.timer apt-daily-upgrade.timer >/dev/null 2>&1 || true
 
-# --- Docker live-restore -----------------------------------------------------
+# --- Docker или Podman (только автообновление) ------------------------------
+CONTAINER_ENGINE="none"
+TARGET_PODMAN_USER="$(detect_podman_user)"
+
 if command -v docker >/dev/null 2>&1; then
+  CONTAINER_ENGINE="docker"
   DAEMON_JSON=/etc/docker/daemon.json
   mkdir -p /etc/docker
   if [[ ! -s "$DAEMON_JSON" ]]; then
@@ -122,21 +142,32 @@ PY
   else
     echo "==> Docker: добавьте \"live-restore\": true в ${DAEMON_JSON} вручную (нет python3)"
   fi
+elif command -v podman >/dev/null 2>&1; then
+  CONTAINER_ENGINE="podman"
+  echo "==> Podman найден: автообновление пакета через apt/unattended-upgrades включено"
+
+  if [[ -n "$TARGET_PODMAN_USER" ]] && id "$TARGET_PODMAN_USER" >/dev/null 2>&1; then
+    if command -v loginctl >/dev/null 2>&1; then
+      loginctl enable-linger "$TARGET_PODMAN_USER" || true
+    fi
+    run_as_user_systemd "$TARGET_PODMAN_USER" "systemctl --user daemon-reload && systemctl --user enable --now podman.socket podman-auto-update.timer" || true
+  fi
+else
+  echo "==> Ни Docker, ни Podman не найдены (обновляются только пакеты ОС)"
 fi
 
-# --- Перезагрузка после обновлений (+ docker prune) -------------------------
+# --- Перезагрузка после обновлений (+ prune docker/podman) ----------------
 REBOOT_SCRIPT=/usr/local/sbin/autoupdate-reboot.sh
 
 if [[ "$AUTO_REBOOT" == "true" ]]; then
-  echo "==> Настройка автоперезагрузки в ${REBOOT_TIME} (docker prune: ${PRUNE_DOCKER})"
+  echo "==> Настройка автоперезагрузки в ${REBOOT_TIME} (prune: ${PRUNE_DOCKER}, engine: ${CONTAINER_ENGINE})"
 
   {
     echo '#!/usr/bin/env bash'
     echo "PRUNE_DOCKER=${PRUNE_DOCKER}"
+    echo "CONTAINER_ENGINE=${CONTAINER_ENGINE}"
+    echo "PODMAN_USER=${TARGET_PODMAN_USER}"
     cat <<'RBEOF'
-# Перезагружает сервер, если после обновлений это требуется (новое ядро и т.п.).
-# Перед перезагрузкой при PRUNE_DOCKER=true чистит Docker: удаляет остановленные
-# контейнеры, неиспользуемые сети и ВСЕ неиспользуемые образы. Тома не трогаются.
 set -uo pipefail
 
 if [[ ! -f /var/run/reboot-required ]]; then
@@ -144,9 +175,20 @@ if [[ ! -f /var/run/reboot-required ]]; then
   exit 0
 fi
 
-if [[ "$PRUNE_DOCKER" == "true" ]] && command -v docker >/dev/null 2>&1; then
-  echo "==> docker system prune -af"
-  timeout 600 docker system prune -af || echo "docker prune не выполнен (продолжаю)" >&2
+if [[ "$PRUNE_DOCKER" == "true" ]]; then
+  if [[ "$CONTAINER_ENGINE" == "docker" ]] && command -v docker >/dev/null 2>&1; then
+    echo "==> docker system prune -af"
+    timeout 600 docker system prune -af || echo "docker prune не выполнен (продолжаю)" >&2
+  elif [[ "$CONTAINER_ENGINE" == "podman" ]] && command -v podman >/dev/null 2>&1; then
+    echo "==> podman system prune -af"
+    if [[ -n "$PODMAN_USER" && "$PODMAN_USER" != "root" ]]; then
+      uid=$(id -u "$PODMAN_USER")
+      runtime_dir="/run/user/${uid}"
+      timeout 600 su - "$PODMAN_USER" -c "XDG_RUNTIME_DIR='${runtime_dir}' DBUS_SESSION_BUS_ADDRESS='unix:path=${runtime_dir}/bus' podman system prune -af" || true
+    else
+      timeout 600 podman system prune -af || true
+    fi
+  fi
 fi
 
 echo "==> Перезагрузка"
@@ -157,7 +199,7 @@ RBEOF
 
   cat > /etc/systemd/system/autoupdate-reboot.service <<EOF
 [Unit]
-Description=Reboot after updates (with optional docker prune)
+Description=Reboot after updates (with optional container prune)
 After=hawser-update.service unattended-upgrades.service
 
 [Service]
@@ -191,7 +233,6 @@ if [[ -x /usr/local/bin/hawser || -f /etc/systemd/system/hawser.service ]]; then
   mkdir -p /var/lib/hawser
   cat > "$UPDATER" <<'EOF'
 #!/usr/bin/env bash
-# Обновляет Hawser до последней версии из GitHub с откатом при неудаче.
 set -euo pipefail
 
 case "$(uname -m)" in
@@ -206,7 +247,6 @@ STATE=/var/lib/hawser/version
 
 CURL=(curl -fsSL --retry 5 --retry-delay 10 --retry-all-errors --connect-timeout 20)
 
-# Версия: сначала через API, при сбое/лимите - через редирект releases/latest
 LATEST=$("${CURL[@]}" "https://api.github.com/repos/Finsys/hawser/releases/latest" 2>/dev/null \
   | grep '"tag_name"' | sed -E 's/.*"tag_name": *"v?([^"]+)".*/\1/' || true)
 if [[ -z "$LATEST" ]]; then
@@ -276,19 +316,12 @@ EOF
   echo "    Первый запуск проверки..."
   systemctl start hawser-update.service || echo "    (проверьте: journalctl -u hawser-update)"
 else
-  echo "==> Hawser не найден, пропускаю (сначала запустите hawser.sh, затем повторите этот скрипт)"
+  echo "==> Hawser не найден, пропускаю"
 fi
 
-# --- проверка ---------------------------------------------------------------
 echo
 echo "==> Проверка unattended-upgrades (dry-run)"
 unattended-upgrade --dry-run 2>&1 | tail -n 5 || true
 
 echo
-echo "Готово."
-echo "  Обновления ОС/ядра/Docker: unattended-upgrades"
-echo "  Авторебут: ${AUTO_REBOOT} (${REBOOT_TIME}), docker prune перед ребутом: ${PRUNE_DOCKER}"
-echo "  Лог ребута:     journalctl -u autoupdate-reboot"
-echo "  Лог apt:        /var/log/unattended-upgrades/unattended-upgrades.log"
-echo "  Таймеры:        systemctl list-timers 'apt-daily*' hawser-update.timer"
-echo "  Лог Hawser:     journalctl -u hawser-update"
+echo "Готово. Движок контейнеров: ${CONTAINER_ENGINE}"

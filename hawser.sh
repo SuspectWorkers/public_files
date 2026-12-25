@@ -1,25 +1,13 @@
 #!/usr/bin/env bash
 # ---------------------------------------------------------------------------
-# Hawser (Edge mode) installer for Debian
+# Hawser (Edge mode) installer for Debian (Docker & rootless Podman)
 # Docs: https://github.com/Finsys/hawser
-#
-# Usage:
-#   sudo bash install-hawser-edge.sh
-#
-# Если GitHub не отдаёт архив (504) - скачайте hawser_<ver>_linux_amd64.tar.gz
-# на другой машине, скопируйте на сервер и запустите с HAWSER_TARBALL=/путь/к/архиву
-# (или задайте зеркало через HAWSER_DOWNLOAD_URL).
-#
-# Non-interactive (e.g. provisioning/CI):
-#   sudo HAWSER_SERVER_URL="wss://dockhand.example.com/api/hawser/connect" \
-#        HAWSER_TOKEN="xxxxx" bash install-hawser-edge.sh
 # ---------------------------------------------------------------------------
 set -euo pipefail
 
 HAWSER_HOME="/var/lib/hawser"
 CONFIG_DIR="/etc/hawser"
 CONFIG_FILE="${CONFIG_DIR}/config"
-STACKS_DIR="/data/stacks"
 INSTALL_DIR="/usr/local/bin"
 VERSION="${HAWSER_VERSION:-latest}"
 
@@ -38,6 +26,43 @@ fi
 echo "==> Installing prerequisites"
 apt-get update -qq
 apt-get install -y -qq curl tar ca-certificates >/dev/null
+
+# --- detect runtime (Docker vs rootless Podman) ------------------------------
+detect_podman_user() {
+  if [[ -n "${PODMAN_USER:-}" ]]; then
+    echo "$PODMAN_USER"
+    return
+  fi
+  if [[ -n "${SUDO_USER:-}" && "${SUDO_USER}" != "root" ]]; then
+    echo "$SUDO_USER"
+    return
+  fi
+  awk -F: '$3 >= 1000 && $1 != "nobody" { print $1; exit }' /etc/passwd || true
+}
+
+RUNTIME="docker"
+TARGET_USER=""
+SOCKET_PATH="/var/run/docker.sock"
+STACKS_DIR="${HAWSER_STACKS_DIR:-/data/stacks}"
+UNIT_AFTER="network-online.target docker.service"
+UNIT_REQUIRES="Requires=docker.service"
+
+if ! command -v docker >/dev/null 2>&1 && command -v podman >/dev/null 2>&1; then
+  RUNTIME="podman"
+  TARGET_USER="$(detect_podman_user)"
+  if [[ -z "$TARGET_USER" ]] || ! id "$TARGET_USER" >/dev/null 2>&1; then
+    echo "Podman detected, but target non-root user could not be determined (set PODMAN_USER)." >&2
+    exit 1
+  fi
+  USER_UID="$(id -u "$TARGET_USER")"
+  USER_HOME="$(getent passwd "$TARGET_USER" | cut -d: -f6)"
+  SOCKET_PATH="/run/user/${USER_UID}/podman/podman.sock"
+  STACKS_DIR="${HAWSER_STACKS_DIR:-${USER_HOME}/.local/share/hawser/stacks}"
+  UNIT_AFTER="network-online.target"
+  UNIT_REQUIRES=""
+fi
+
+echo "==> Runtime: ${RUNTIME} | Stacks dir: ${STACKS_DIR} | Socket: ${SOCKET_PATH}"
 
 # --- collect Edge mode connection details -------------------------------------
 DOCKHAND_SERVER_URL="${HAWSER_SERVER_URL:-}"
@@ -65,12 +90,10 @@ case "$ARCH_RAW" in
   *) echo "Unsupported architecture: $ARCH_RAW" >&2; exit 1 ;;
 esac
 
-# curl с повторами: GitHub иногда отдаёт временные 502/503/504
 CURL=(curl -fsSL --retry 5 --retry-delay 10 --retry-all-errors --connect-timeout 20)
 
 echo "==> Fetching Hawser (${OS}/${ARCH}, version: ${VERSION})"
 if [[ "$VERSION" == "latest" ]]; then
-  # Сначала через API, при сбое/лимите - через редирект releases/latest
   LATEST_VERSION=$("${CURL[@]}" "https://api.github.com/repos/Finsys/hawser/releases/latest" 2>/dev/null \
     | grep '"tag_name"' | sed -E 's/.*"tag_name": *"v?([^"]+)".*/\1/' || true)
   if [[ -z "$LATEST_VERSION" ]]; then
@@ -91,12 +114,10 @@ fi
 TMP_DIR=$(mktemp -d)
 trap 'rm -rf "$TMP_DIR"' EXIT
 if [[ -n "${HAWSER_TARBALL:-}" ]]; then
-  # Готовый архив, скачанный вручную (если GitHub недоступен с этого сервера)
   [[ -f "$HAWSER_TARBALL" ]] || { echo "Файл не найден: $HAWSER_TARBALL" >&2; exit 1; }
   echo "    Используется локальный архив: $HAWSER_TARBALL"
   cp "$HAWSER_TARBALL" "$TMP_DIR/hawser.tar.gz"
 else
-  # HAWSER_DOWNLOAD_URL - свой URL/зеркало вместо github.com
   "${CURL[@]}" "${HAWSER_DOWNLOAD_URL:-$DOWNLOAD_URL}" -o "$TMP_DIR/hawser.tar.gz"
 fi
 tar -xzf "$TMP_DIR/hawser.tar.gz" -C "$TMP_DIR"
@@ -107,6 +128,10 @@ echo "==> Creating directories"
 mkdir -p "$CONFIG_DIR"
 mkdir -p "$STACKS_DIR"
 mkdir -p "${HAWSER_HOME}/.docker"
+
+if [[ "$RUNTIME" == "podman" ]]; then
+  chown -R "${TARGET_USER}:" "$STACKS_DIR"
+fi
 
 # --- config file (Edge mode) ----------------------------------------------------
 if [[ -f "$CONFIG_FILE" ]]; then
@@ -119,7 +144,8 @@ echo "==> Writing ${CONFIG_FILE}"
 cat > "$CONFIG_FILE" <<EOF
 # Hawser Configuration - Edge Mode
 # See https://github.com/Finsys/hawser for documentation
-DOCKER_SOCKET=/var/run/docker.sock
+DOCKER_SOCKET=${SOCKET_PATH}
+STACKS_DIR=${STACKS_DIR}
 DOCKHAND_SERVER_URL=${DOCKHAND_SERVER_URL}
 TOKEN=${TOKEN}
 BIND_ADDRESS=127.0.0.1
@@ -128,16 +154,24 @@ chmod 600 "$CONFIG_FILE"
 
 # --- systemd unit ----------------------------------------------------------------
 echo "==> Installing systemd service"
+USER_DIRECTIVE=""
+RW_PATHS="${SOCKET_PATH} ${STACKS_DIR} ${HAWSER_HOME} /tmp"
+if [[ "$RUNTIME" == "podman" ]]; then
+  USER_DIRECTIVE="User=${TARGET_USER}"
+  RW_PATHS="/run/user/${USER_UID}/podman ${STACKS_DIR} ${HAWSER_HOME} /tmp"
+fi
+
 cat > /etc/systemd/system/hawser.service <<EOF
 [Unit]
-Description=Hawser - Remote Docker Agent for Dockhand
+Description=Hawser - Remote Agent for Dockhand
 Documentation=https://github.com/Finsys/hawser
-After=network-online.target docker.service
+After=${UNIT_AFTER}
 Wants=network-online.target
-Requires=docker.service
+${UNIT_REQUIRES}
 
 [Service]
 Type=simple
+${USER_DIRECTIVE}
 ExecStart=${INSTALL_DIR}/hawser
 Restart=always
 RestartSec=10
@@ -148,8 +182,8 @@ Environment=HOME=${HAWSER_HOME}
 # Security hardening
 NoNewPrivileges=false
 ProtectSystem=strict
-ProtectHome=true
-ReadWritePaths=/var/run/docker.sock ${STACKS_DIR} ${HAWSER_HOME} /tmp
+ProtectHome=false
+ReadWritePaths=${RW_PATHS}
 
 [Install]
 WantedBy=multi-user.target
@@ -159,7 +193,9 @@ systemctl daemon-reload
 systemctl enable --now hawser
 
 echo ""
-echo "Hawser installed and running in Edge mode."
-echo "  Config:  ${CONFIG_FILE}"
-echo "  Status:  systemctl status hawser"
-echo "  Logs:    journalctl -u hawser -f"
+echo "Hawser installed and running in Edge mode (${RUNTIME})."
+echo "  Config:     ${CONFIG_FILE}"
+echo "  Stacks dir: ${STACKS_DIR}"
+echo "  Socket:     ${SOCKET_PATH}"
+echo "  Status:     systemctl status hawser"
+echo "  Logs:       journalctl -u hawser -f"

@@ -38,7 +38,7 @@ run_as_user_systemd() {
   bus_addr="unix:path=${runtime_dir}/bus"
 
   if [[ -S "${runtime_dir}/bus" ]]; then
-    su - "$user" -c "XDG_RUNTIME_DIR='${runtime_dir}' DBUS_SESSION_BUS_ADDRESS='${bus_addr}' $*"
+    su - "$user" -c "export XDG_RUNTIME_DIR='${runtime_dir}' DBUS_SESSION_BUS_ADDRESS='${bus_addr}'; $*"
   else
     echo "    WARN: user systemd bus для ${user} не найден" >&2
     return 1

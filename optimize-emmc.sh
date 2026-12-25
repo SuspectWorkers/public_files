@@ -48,7 +48,7 @@ fi
 
 # 2. tmpfs для /tmp и /var/tmp
 if [[ "$ADD_TMPFS" == "true" ]]; then
-  for mp_spec in "/tmp|size=512M" "/var/tmp|size=256M"; do
+  for mp_spec in "/tmp|size=512M"; do
     mp="${mp_spec%%|*}"
     sz="${mp_spec##*|}"
     if ! grep -qE "[[:space:]]${mp}[[:space:]]+tmpfs[[:space:]]" /etc/fstab; then
